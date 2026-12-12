@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <title>MyBlog</title>
+  <style>
+    /* 全局字体大小调整 */
+    html {
+        font-size: 16px;
+    }
+
+    body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        line-height: 1.8;
+        color: #333;
+    }
+
+    /* 全局标题大小 */
+    h1 { font-size: 2rem; }
+    h2 { font-size: 1.6rem; }
+    h3 { font-size: 1.3rem; }
+    h4 { font-size: 1.1rem; }
+
+    /* 正文内容 */
+    p, li {
+        font-size: 1rem;
+        line-height: 1.8;
+    }
+
+    /* 链接样式 */
+    a {
+        color: #007bff;
+        text-decoration: none;
+    }
+
+    a:hover {
+        color: #0056b3;
+        text-decoration: underline;
+    }
+
+    /* 容器通用样式 */
+    .container {
+        max-width: 800px;
+        margin: 0 auto;
+        padding: 0 2rem;
+    }
+  </style>
+</head>
+
+<body>
+  <section class="section">
+    <div class="container">
+      
+<article class="post-container">
+    <header class="post-header">
+        <h1 class="post-title">MiniMax-M4 深度解读：一份&quot;算力受限条件下的系统优化教科书&quot;</h1>
+        
+        <div class="post-date">2026-12-12</div>
+        
+    </header>
+    
+    <div class="post-content">
+        <blockquote>
+<p>论文：<em>MiniMax-M4: Scaling Model Intelligence Under Compute Constraints</em>
+规格：2.74T 总参数 / 66B 激活参数 / 1M 上下文 / 原生多模态 MoE
+一句话总结：<strong>这不是一篇"我们又训了个更大的模型"的论文，而是一篇"在给定算力与硬件异构性的前提下，如何把 FLOPs、字节、瓦特三种资源同时压到极限"的工程总纲。</strong></p>
+</blockquote>
+<hr />
+<h2 id="0-wei-shen-me-zhe-pian-lun-wen-zhi-de-zhu-xing-du">0. 为什么这篇论文值得逐行读</h2>
+<p>大多数模型技术报告的结构是：架构 → 数据 → 训练 → 评测。M4 报告也是这个结构，但它的<strong>权重分配完全不同</strong>：架构 7 页、训练与推理基础设施 15 页、后训练（含 RL 基础设施）30 页。真正的贡献密度集中在第 3 章和第 6.4 节。</p>
+<p>它想解决的问题可以写成一句目标函数：</p>
+<pre><code>最大化  Intelligence / (可用算力 × 时间)
+s.t.  硬件异构（含非 NVIDIA 加速器）、HBM 容量不足、功率墙、故障率随规模上升
+</code></pre>
+<p>围绕这个目标，论文做了四个层次的"资源再分配"，且每一层都有可验证的数字：</p>
+<table><thead><tr><th>层次</th><th>瓶颈</th><th>手段</th><th>量化收益</th></tr></thead><tbody>
+<tr><td>模型架构</td><td>KV 容量 + 注意力算术强度</td><td>MSA2（共享 KV MQA + 细粒度块稀疏 + 压缩索引 + 索引前瞻）</td><td>训练 BF16 前向 <strong>3.98×</strong>、反向 <strong>1.54×</strong>；推理 FP8 prefill <strong>4.48×</strong>、decode <strong>8.00×</strong>（相对 MSA）</td></tr>
+<tr><td>存储层级</td><td>长会话 KV 装不进 HBM</td><td>MFlashKV：KV 直接放 SSD + 前瞻预取</td><td>上下文可超出 HBM 容量而不牺牲延迟</td></tr>
+<tr><td>训练系统</td><td>流水线气泡、通信、故障停机</td><td>combined-1F1B、UltraEP 异步副本、MagiSparse、KL 预取、三级视觉负载均衡、Agent 化 RCA</td><td>MFU/ETTR 是显式优化目标</td></tr>
+<tr><td>推理系统</td><td>功率墙、小 batch 权重访存</td><td>功率感知调度、AFD、Fast MegaEngine 常驻 megakernel、专用 indexer 卡</td><td>prefill 延迟 −6%（一半来自下游升频）、单请求 100 tps @ 1589 tps/chip</td></tr>
+</tbody></table>
+<p>后训练再叠一层算力经济学：<strong>RL 只花了预训练算力预算的 21%</strong>（mid-training 20%），却拿到了"未见饱和"的曲线。</p>
+<hr />
+<h2 id="1-xian-zuo-suan-shu-m4-zhen-zheng-de-cheng-ben-jie-gou-zai-na-li">1. 先做算术：M4 真正的成本结构在哪里</h2>
+<p>任何一个"极致利用"的故事都必须先把账算清楚。用论文给的参数做量级推演（以下为本文推算，论文未直接给出）：</p>
+<p><strong>激活参数视角的单 token 计算量</strong></p>
+<pre><code>C_forward ≈ 6 × N_active = 6 × 66e9 ≈ 396 GFLOPs / token
+</code></pre>
+<p>对比 2.74T 稠密模型（16.4 TFLOPs/token），MoE 结构带来约 <strong>41×</strong> 的计算节省。这是它能"以 2.74T 之身跑在 Ascend 950DT 上"的第一层原因——但只是第一层。</p>
+<p><strong>KV 缓存视角的单 token 存量</strong></p>
+<p>MSA2 的 Main Branch 用 MQA：128 个 query head 共享 <strong>1 个</strong> KV head，每层每 token 只缓存一个 <code>d=256</code> 的共享向量（K 与 V 复用同一张量）。</p>
+<pre><code>68 层 × 256 维 × 1 byte(FP8) ≈ 17.4 KB / token
+</code></pre>
+<p>这有多小？传统 MHA（128 KV head）在同等维度下是它的 128 倍；即便对比 DeepSeek 风格 MLA，也是数倍到十数倍的差距。<strong>1M token 全量历史 ≈ 17.4 GB</strong>。</p>
+<p><strong>decode 视角的单 token 访存</strong></p>
+<pre><code>权重：66B active × 0.5 byte (FP4) ≈ 33 GB / step（batch 内可摊销）
+KV  ：68 层 × 2048 选中 token × 256 B ≈ 35.6 MB / token
+</code></pre>
+<p>结论非常关键，也是全篇的隐藏主线：</p>
+<blockquote>
+<p><strong>在 2.74T/66B 这个尺度上，decode 是"权重访存绑定"的。KV 读取量比权重读取量小三个数量级。</strong></p>
+</blockquote>
+<p>所以 MSA2 的目标不是"省带宽"，而是：</p>
+<ol>
+<li><strong>省容量</strong>（容量决定并发数 → 决定吞吐与单位成本）；</li>
+<li><strong>把注意力这一步的算术强度拉高</strong>，让它在 roofline 上不再是一个"内存绑定的小算子"，否则它会在 pipeline 里变成无法与 MoE 交叠的串行尾巴。</li>
+</ol>
+<p>这就是为什么论文说"选择更少的 token 并不必然让稀疏注意力更快"——它把稀疏注意力的性能问题正确地归因为<strong>算术强度、MMA tile 利用率、padding/masking 开销</strong>，而不是"FLOPs 太多"。</p>
+<hr />
+<h2 id="2-msa2-ba-jia-gou-dang-zuo-roofline-de-han-shu-lai-jie">2. MSA2：把架构当作 roofline 的函数来解</h2>
+<p>第 2.1 节给了四个架构改进，第 3.1 节给了它们对应的 roofline 推导。<strong>这是全文技术密度最高的部分，也是最容易被读者跳过的部分。</strong> 逐个讲透：</p>
+<h3 id="2-1-q-kv-tou-bi-128-yi-ge-wei-liao-mma-tile-xing-zhuang-er-she-de-chao-can">2.1 Q/KV 头比 = 128：一个"为了 MMA tile 形状"而设的超参</h3>
+<p>设 N 个 query head 共享 1 个 KV head，比例为 r = N_q/N_kv。前向两个矩阵乘的 FLOPs 与访存：</p>
+<pre><code>FLOPs_MMA = 2·r·N·d_q·d + 2·r·N·d·d_v = 2·r·N·d·(d_q + d_v)
+IO        = N·(m_q + m_o) + r·N·m_kv          (选中 KV 数据在 r 个 query head 间复用)
+=&gt; FLOPs/IO ≈ 2r(d_q+d_v) / m_kv
+</code></pre>
+<p><strong>算术强度对 r 线性增长。</strong> 更妙的是第二重收益：把 128 个 query head 排在 score 矩阵的行方向上，行维天然足够大，<strong>不需要 padding 就能填满 MMA tile</strong>。论文原文说得很直白："with too few query heads per KV head, this dimension may require padding to meet MMA shape requirements."</p>
+<p>换句话说，r=128 同时解决三件事：</p>
+<ul>
+<li>KV 复用率（带宽）</li>
+<li>MMA tile 利用率（算力）</li>
+<li>softmax/SFU 开销被更多矩阵乘摊薄</li>
+</ul>
+<p>而 r=1 的另一面是<strong>反向传播的梯度通信量下降一个数量级</strong>：128 个 head 共享同一份 KV，global gradient accumulation 的流量直接除以 128。</p>
+<h3 id="2-2-head-dim-256-wei-liao-wei-bao-mma-e-si-sfu">2.2 head dim = 256：为了"喂饱 MMA，饿死 SFU"</h3>
+<p>这一条是全篇最精细的定量论证。现代 GPU 上矩阵单元吞吐的增长速度远快于 SFU（指数运算）。于是：</p>
+<pre><code>n_exp = N·h·S                       (指数运算次数，随序列长度线性)
+FLOPs_MMA / n_exp = 2(d_q + d_v)     (每个指数背后有多少矩阵乘)
+</code></pre>
+<p><strong>head dim 越大，每个 score 背后的矩阵乘越多，softmax 的相对成本越低。</strong> 但 d 不能无限大：反向传播需要同时驻留操作数、中间结果、梯度累加器，d 增大会挤压片上缓冲，逼出更小的 compute tile，反而降低复用率与 MMA 吞吐。</p>
+<p>结论：d=256 是"MMA/SFU 平衡"与"反向大 tile 可驻留"的交叉点。作者把这种取参方式称为 co-design——<strong>参数不是搜出来的，是解出来的。</strong></p>
+<h3 id="2-3-gong-xiang-k-v-zhang-liang-ba-fan-xiang-de-atomic-liu-liang-kan-dao-1-2">2.3 共享 K/V 张量：把反向的 atomic 流量砍到 1/2</h3>
+<p>这段推导是全文最"硬核"的一处，值得完整复述。</p>
+<p>反向传播有两种遍历顺序：</p>
+<ul>
+<li><strong>Q-outer / KV-inner</strong>：一个 workgroup 处理"同一位置的、共享 KV head 的 r 个 query head"，K/V 与 dO 在片上复用，dQ 在片上累加（写一次）。代价：不同 query tile 对同一 KV 位置的梯度贡献必须<strong>全局原子累加</strong>。</li>
+<li><strong>KV-outer / Q-inner</strong>：以一个逻辑 KV block 为任务，K/V/dK/dV 全部本地复用本地归约；代价：每个选中 block 都要<strong>重读</strong> Q 和 dO，且 dQ 需跨 block 全局累加。</li>
+</ul>
+<p>在同一选中 token 预算下，两者的重复读比例为：</p>
+<pre><code>IO_read-route / IO_re-read-outer = (r − 1) / r     →   r 越大，Q-outer 越占优
+</code></pre>
+<p>r=128 且 block 只有 16 token 时，Q-outer 完胜。但它留下一个尾巴：</p>
+<pre><code>单独 K/V 的 atomic 流量 ≈ 8·r·N·(d + d_v)
+</code></pre>
+<p>作者的对策堪称"一个数据布局改动换一半通信"：<strong>让 K 和 V 共用同一块底层张量</strong>，kernel 在片上先把 dK、dV 两份梯度合并，再发出<strong>一次</strong>原子累加：</p>
+<pre><code>atomic 流量 ≈ 8·r·N·d      →  降为原来的 d/(d+d_v)
+</code></pre>
+<p>这就是论文里"shared KV"最有价值的隐藏收益——它表面上是省容量，实质上是<strong>省反向的原子带宽与争用</strong>。</p>
+<h3 id="2-4-block-16-bu-shi-wei-liao-jing-du-shi-wei-liao-4-kib-ye-dui-qi">2.4 block = 16：不是为了精度，是为了 4 KiB 页对齐</h3>
+<p>MSA 用 block=128、k=16（约 2048 token 预算）；MSA2 反过来用 <strong>block=16、k=128</strong>，选择粒度细 8 倍，预算仍为 2048 token。</p>
+<p>两个理由：</p>
+<p><strong>（a）对齐硬件传输粒度。</strong> 16 token × d=256 × 1 byte(8-bit KV) = <strong>恰好 4096 字节 = 一个 SSD page</strong>。论文明确写着"eliminating read amplification"。这一条是 MFlashKV 能成立的前提：<strong>如果 block 不对齐页，SSD offload 的收益会被读放大吃掉。</strong></p>
+<p><strong>（b）TopK 的工程化。</strong> 1M 上下文 / 16 = 65,536 个候选，block ID 恰好 16 bit；score 用 FP16 的保序 16-bit 编码，与 block ID 打包进一个 32-bit key，于是"比较分数"和"携带 ID"变成一次原生 32-bit 比较 + subgroup 归约。<strong>TopK 从两次数据流变成一次数据流。</strong></p>
+<p>同时明确拒绝了 token 级选择（block=1）：候选池爆炸、索引位宽变大、内存碎片化，跨 HBM/SSD 的连续段假设失效。</p>
+<blockquote>
+<p><strong>一条可迁移的原则：稀疏注意力的 block size 不是一个"精度超参"，它是"存储层级 + ISA 位宽 + MMA tile"三者的公约数。</strong></p>
+</blockquote>
+<h3 id="2-5-rotary-free-values-yi-ge-bei-di-jing-du-fang-da-de-zheng-que-xing-wen-ti">2.5 rotary-free values：一个被低精度放大的正确性问题</h3>
+<p>这段很短但信息量极大。Main Branch 的 value 只取 256 维中的<strong>非旋转 192 维</strong>（<code>c = [c_rot; c_non-rot]</code>）。为什么不像 DeepSeek-V4 那样用 VO-RoPE 在输出端反向旋转抵消位置信息？</p>
+<p>作者的论证是<strong>数值层面的</strong>：反向旋转的抵消只在精确算术下成立。当中间表示以 BF16/FP8 存储时，旋转对内部的 outlier 通道造成不可逆的舍入误差，在自注意力位置（q=k，即 trailing token 的 value 梯度）上相对误差尤其严重。</p>
+<p>所以正确做法是<strong>根本不做第二次旋转</strong>——用 192 维非旋转 value 换取零逆旋转，同时保留完整的 256 维 key，不增加共享 KV 占用。</p>
+<blockquote>
+<p>这是"低精度全栈"反向塑造模型架构的典型案例：<strong>一个在高精度下无害的数学技巧，在 FP8/BF16 全链路里会变成一个 bug。</strong></p>
+</blockquote>
+<h3 id="2-6-suo-yin-qian-zhan-lookahead-ba-yi-lai-bian-cheng-diao-du-chuang-kou">2.6 索引前瞻（lookahead）：把"依赖"变成"调度窗口"</h3>
+<p>这是 MSA2 与所有 DSA 类方法的<strong>结构性差异</strong>，也是整篇论文最优雅的设计。</p>
+<p>标准稀疏注意力里，第 ℓ 层的 block 选择依赖第 ℓ 层的输入 → 选择 → 取 KV → 注意力，是一条纯串行链，无法与任何东西交叠。</p>
+<p>MSA2 让第 ℓ 层的 Index Branch 去看第 ℓ−2 层的残差流（<strong>MoE 之前</strong>的状态）：</p>
+<pre><code>x_ℓ = RMSNorm_{ℓ-2}(u_{ℓ-2})     (u = 第 ℓ-2 层 attention 之后、MoE 之前的残差)
+</code></pre>
+<p>但第 ℓ 层<strong>仍然用自己的 indexer 参数、自己的 norm、自己的 query</strong>，只是"输入提前了两层"。于是关键收益出现：</p>
+<pre><code>调度窗口 = 2 个 MoE block + 1 个 attention block
+</code></pre>
+<p>在这段时间里可以完成：</p>
+<ul>
+<li>indexer 打分与前缀和（与 expert-parallel 的 dispatch/combine 通信重叠）</li>
+<li>从 host memory / SSD <strong>异步预取</strong>选中的 KV block（与计算重叠）</li>
+</ul>
+<p>代价也很清楚，论文诚实地列了出来：前 2 层没有前瞻、必须走关键路径；并且 selection 用的是<strong>代理状态</strong>（可能已经过时两层）而非精确的当前状态。这是一个用极小的选择质量损失，换取整条链路的可流水化——<strong>用 2 层的语义近似，买下整个系统的重叠能力。</strong></p>
+<h3 id="2-7-xiao-guo">2.7 效果</h3>
+<p>Figure 6 给出的相对 kernel 吞吐（相对 MSA=1×，只计注意力 kernel 本身）：</p>
+<table><thead><tr><th>工作负载</th><th>MSA2 相对 MSA</th></tr></thead><tbody>
+<tr><td>BF16 前向（训练）</td><td><strong>3.98×</strong></td></tr>
+<tr><td>BF16 反向（训练）</td><td>1.54×</td></tr>
+<tr><td>FP8 prefill（推理）</td><td><strong>4.48×</strong></td></tr>
+<tr><td>FP8 decode（推理）</td><td><strong>8.00×</strong></td></tr>
+</tbody></table>
+<p>反向只有 1.54× 是完全合理的：反向无法像前向那样"只算选中的 2048 个 token"，它需要重算概率、需要原子累加 KV 梯度。<strong>这也解释了为什么共享 KV 张量的 atomic 优化是必需品而不是锦上添花。</strong></p>
+<hr />
+<h2 id="3-mflashkv-ba-kv-ti-chu-hbm-dan-rang-yan-chi-bu-bian">3. MFlashKV：把 KV 踢出 HBM，但让延迟不变</h2>
+<h3 id="3-1-wen-ti-wei-shen-me-hui-chu-xian">3.1 问题为什么会出现</h3>
+<p>按 17.4 KB/token 算，单个 1M 会话只有 17 GB。但工程现实是：</p>
+<ul>
+<li>多轮 agent 会话必须<strong>保留完整历史</strong>（因为下一轮的稀疏选择可能落到任何历史 block，不能像滑窗那样丢弃）；</li>
+<li>权重在 FP4 下约 1.37 TB，本身就吃掉超级节点的大部分 HBM；</li>
+<li>并发会话数 × 历史长度 的乘积增长远快于 HBM 容量增长。</li>
+</ul>
+<p>于是冷历史必须外置。但"外置"在常规实现里等于"延迟灾难"，因为取数在关键路径上。</p>
+<h3 id="3-2-san-jian-shi-zu-he-qi-lai-cai-cheng-li">3.2 三件事组合起来才成立</h3>
+<ol>
+<li><strong>页对齐的 KV 布局</strong>（第 2.4 节）：16 token × 256 dim × 1B = 4 KiB，读一次就是一次页读，无读放大。</li>
+<li><strong>前瞻 indexer 提供的提前量</strong>：选择在第 ℓ−2 层就产生，取数有 2 个 MoE + 1 个 attention 的时间。</li>
+<li><strong>GPU 驱动的异步 I/O</strong>：拆成两个 kernel——
+<ul>
+<li><em>submission kernel</em>：发出计划内的读，<strong>然后返回</strong>（不允许常驻的 I/O polling kernel 占着 SM）；</li>
+<li><em>completion kernel</em>：在注意力消费之前校验完成、建立数据可见性。</li>
+</ul>
+</li>
+</ol>
+<p>配合 planner 做三件事：按 query 位置<strong>去重</strong>选择、解析 cache hit、为缺失 block 预<strong>留</strong> HBM slot；prefill 期的选择用于<strong>预热</strong> decode 缓存。</p>
+<blockquote>
+<p>这是"用软件前瞻换取存储层级扩展"的标准范式：<strong>把容量问题转换成调度问题。</strong></p>
+</blockquote>
+<hr />
+<h2 id="4-xun-lian-ce-ba-qi-pao-tong-xin-ting-ji-du-zhe-suan-cheng-suan-li-sun-shi">4. 训练侧：把气泡、通信、停机都折算成算力损失</h2>
+<p>第 3.2 节的每一个设计都在回答同一个问题：<strong>在一个 2.74T 模型的大规模训练里，实际浪费掉的算力在哪里？</strong></p>
+<h3 id="4-1-liu-shui-xian-combined-1f1b-jiao-cuo-vpp">4.1 流水线：combined-1F1B + 交错 VPP</h3>
+<p>配置：PP=4、VPP=2、8 个 micro-batch。前向与反向在<strong>同一时间窗口内并发</strong>，ViT 被完全解耦：</p>
+<ul>
+<li>ViT 在<strong>所有 rank 上复制</strong>，其前向在 LLM 前向-反向调度开始前处理全局 batch 的所有视觉输入；</li>
+<li>LLM 调度结束后，<strong>重算 ViT 激活</strong>再跑 ViT 反向；</li>
+<li>ViT 计算与 LLM 的<strong>参数 all-gather、梯度 reduce</strong> 重叠。</li>
+</ul>
+<h3 id="4-2-wei-shen-me-bu-yong-activation-offloading">4.2 为什么<strong>不</strong>用 activation offloading</h3>
+<p>这条决策非常能说明作者的取舍标准：</p>
+<blockquote>
+<p>"我们使用 selective recomputation 而不是 activation offloading，因为 host-device 传输会与基于 RDMA 的 MoE token dispatch/combine <strong>争抢同一份互联带宽和内存带宽</strong>。"</p>
+</blockquote>
+<p>也就是说：<strong>省显存的手段本身要花带宽，而带宽正是 MoE 训练最稀缺的资源。</strong> 同样的逻辑也解释了为什么要在用完立刻释放 MoE 激活、FC1 输出、EP 通信缓冲、permutation 梯度——峰值显存是靠"生命周期管理"压下来的，不是靠搬走。</p>
+<h3 id="4-3-ultraep-ba-fu-ben-cong-guan-jian-lu-jing-shang-zhai-diao">4.3 UltraEP：把"副本"从关键路径上摘掉</h3>
+<p>UltraEP 原本的设计有两个致命点，都与 1F1B 重叠冲突：</p>
+<ul>
+<li>dispatch 要等副本权重就绪 → <strong>dispatch 变成了隐式屏障</strong>；</li>
+<li>计算 kernel 必须在下一层 MoE 开始前归约完副本梯度。</li>
+</ul>
+<p>重设计：</p>
+<table><thead><tr><th>原问题</th><th>解法</th></tr></thead><tbody>
+<tr><td>dispatch 等权重</td><td>副本权重<strong>只在 expert GEMM 前需要</strong>，因此在配对的 attention 前向期间发送，GEMM 前才 wait；用 per-peer release/acquire 协议确认传输完成（不再靠 dispatch 充当屏障）</td></tr>
+<tr><td>副本梯度归约抢算力</td><td>走 GPU <strong>DMA copy engine</strong> 批量传输，与异步 bulk-copy unit 驱动的本地归约流水化，把算力留给重叠中的 attention 反向</td></tr>
+<tr><td>长尾延迟</td><td>移除"副本清空缓冲前的跨 rank 等待"——这是长尾的主要来源</td></tr>
+</tbody></table>
+<blockquote>
+<p>关键词：<strong>通信不该占用计算单元，能用 copy engine 的事不要用 SM 做。</strong></p>
+</blockquote>
+<h3 id="4-4-magisparse-kl-fan-xiang-yu-qu-kua-fen-zhi-yi-lai-wa-jue">4.4 MagiSparse + KL 反向预取：跨分支依赖挖掘</h3>
+<p>MSA2 有 Index / Main 两个分支，二者存在"计算阶段不依赖远端历史"的空隙，正好用来重叠通信：</p>
+<ul>
+<li>前向：index 交换 ∥ main 分支投影；main KV 交换 ∥ indexer 打分 + TopK</li>
+<li>反向：一个分支的历史交换/梯度归约 ∥ 另一个分支的反向计算</li>
+</ul>
+<p>更关键的是 <strong>KL 反向预取</strong>：indexer 的 KL 反向<strong>只依赖前向张量和已保存的统计量</strong>，不依赖下游注意力梯度。所以它可以在 <strong>MoE dispatch-backward 之前</strong>执行：</p>
+<pre><code>无预取：MLP fwd → 等 MoE → 重算+注意力反向          （大量暴露的 wait）
+有预取：MLP fwd ∥ (K/V 交换) → 稀疏重放+KL 反向 ∥ MoE dispatch bwd → 注意力反向
+</code></pre>
+<p>Figure 10 用 "dashed gray = exposed wait" 明确标注了被消除的等待。<strong>这是"把不依赖的算子提前，用语义分析换重叠率"的范本。</strong></p>
+<h3 id="4-5-shi-jue-bian-ma-qi-de-san-ji-fu-zai-jun-heng">4.5 视觉编码器的三级负载均衡</h3>
+<p>即使 ViT 与 LLM 解耦，ViT 内部的不均衡仍会拖累端到端。三级从粗到细、可独立开关：</p>
+<ol>
+<li><strong>DP 级</strong>：不按 global batch 位置绑样本，而是<strong>加载前</strong>按预估 ViT 成本预分配样本到 DP rank，只交换 per-sample 元数据；可选 step 轮转 + 跨节点 tie-break，避免大图永远落在 rank 0。</li>
+<li><strong>Image 级</strong>：样本内分辨率差异大时，用 min-heap LPT 把<strong>单张图</strong>从过载 rank 迁到空闲 rank，成本模型对 patch 数<strong>二次</strong>（反映注意力计算）。</li>
+<li><strong>Token 级</strong>：单张超高分辨率图/长视频仍可能独占，用<strong>虚拟 CP 组</strong>每轮评估 token 负载与尾部严重度，仅当 <code>max/mean &gt; 1.5</code> 时才启用 ViT-CP，且只对 transformer block 沿 token 切分，并相应缩放复制权重的梯度。</li>
+</ol>
+<blockquote>
+<p>精妙之处：<strong>不做"永远开着"的静态 CP</strong>，而是阈值触发的弹性 CP。静态 CP 在负载均衡时纯属额外通信开销。</p>
+</blockquote>
+<h3 id="4-6-gu-zhang-ba-ting-ji-shi-jian-xie-cheng-ke-you-hua-de-gong-shi">4.6 故障：把停机时间写成可优化的公式</h3>
+<p>论文直接给出损失分解：</p>
+<pre><code>T_lost = T_detect + T_diagnose + T_restart + T_reload
+</code></pre>
+<p>前两项靠 <strong>Agent 驱动的根因分析</strong>压缩，后两项靠<strong>快速恢复</strong>压缩。三层遥测（硬件 / 中间件 / 应用）之上，核心工具是 <strong>MGraph</strong>：</p>
+<ul>
+<li>把运行期延迟映射到<strong>全 rank 执行依赖图</strong>，结构相同的 rank 共享图模板（全集群快速分析）；</li>
+<li>用<strong>关键路径分析 + what-if 回放</strong>（把可疑算子延迟重置为健康基线，估计可回收的 step 时间）定位根因算子与根因 rank。</li>
+</ul>
+<p>这解决了同步训练里最反直觉的一件事：<strong>一块降频的 GPU 会让所有依赖它的 rank 一起变慢，于是"等待者"看起来才是慢的。</strong> 没有依赖图，你只会不断修受害者。</p>
+<p>恢复侧：C++ 扩展预编译进镜像、Triton kernel 与 autotune 结果共享缓存、数据集索引每节点只取一次、checkpoint 预取进 page cache、启动 warm-up 预热集合通信与 JIT。</p>
+<p>Checkpoint 走异步：训练只在"参数与优化器状态拷进 pinned /dev/shm"时暂停，随后把 buffer 引用交给后台 worker——<strong>刻意避开可扩展分配器段下的跨进程 GPU 内存共享</strong>。这些 buffer 同时兼作节点本地内存级 checkpoint tier，异步落盘。</p>
+<blockquote>
+<p>这套东西的直接产出是 <strong>ETTR（Effective Training Time Ratio）</strong>——一个比 MFU 更诚实的指标：它把"你买了但没在算的小时数"也算进去了。</p>
+</blockquote>
+<hr />
+<h2 id="5-tui-li-ce-gong-lu-qiang-shi-xin-de-roofline-quan-wen-zui-fan-zhi-jue-de-yi-jie">5. 推理侧：功率墙是新的 roofline（全文最反直觉的一节）</h2>
+<p>第 3.3.4 节值得单独拿出来讲，因为它推翻了一个行业默认假设。</p>
+<h3 id="5-1-xian-xiang">5.1 现象</h3>
+<p>当 3.1 与 3.3.3 的设计把访存停顿和流水线气泡都消掉之后，<strong>持续 prefill 会先撞到功率墙，而不是算力墙</strong>。此时：</p>
+<blockquote>
+<p>"孤立算子的延迟不再能可加地预测端到端延迟。"</p>
+</blockquote>
+<p>观测：compute 密集的 QKV / output projection 从第一层起就运行在受限频率上；而中等强度的 MSA2 注意力与 MoE grouped GEMM <strong>从接近标称 boost 频率开始，随后逐层变慢</strong>。</p>
+<p>原因被归到两套硬件功率管理时间尺度的耦合：一个快速保护机制限制瞬时高功率下的频率，一个较慢的自适应控制基于多个观测窗口的累计功耗调整频率。而<strong>频率状态是跨计算资源共享的</strong>——于是高功耗的 projection 给后续的 attention / MoE 留下了一个"低频率遗产"。</p>
+<h3 id="5-2-jue-ding-xing-shi-yan">5.2 决定性实验</h3>
+<p>把 projection 替换成<strong>时长匹配的占位算子</strong>（持续张量计算 + 访存，但保持在有效功率约束之下），<strong>不做任何其他改动</strong>：</p>
+<ul>
+<li>下游未修改的算子加速约 <strong>10%</strong>；</li>
+<li><strong>这个收益超过了直接把 projection 整个删掉。</strong></li>
+</ul>
+<blockquote>
+<p><strong>给一个 kernel 塑形功率，比删掉它的工作更有利于它的后继者。</strong></p>
+</blockquote>
+<p>也就是说，一个算子的真实成本 = 它自己的时间 + <strong>它留给后续算子的频率外部性</strong>。</p>
+<h3 id="5-3-you-ci-tui-chu-de-san-tiao-bian-cheng-yuan-ze">5.3 由此推出的三条编程原则</h3>
+<p><strong>(a) 接受硬件降频，而不是规避它。</strong>
+动态功率 <code>P_dyn ∝ C·V²·f</code>，在考虑的电压-频率区间内有效指数 α &gt; 2，故</p>
+<pre><code>E_op = P_dyn / f ∝ f^(α−1)
+</code></pre>
+<p>降频是<strong>降低功耗需求的高效手段</strong>。实测中，限制活跃计算资源或串行化流水线虽能避免撞墙，却使受限算子自身延迟上升 <strong>60%~150%</strong>——比降频差得多。</p>
+<p><strong>(b) 面向能耗而非延迟做 kernel 调优。</strong>
+对于"频率不敏感、受功率约束"的 projection，不去追单算子最快，而是<strong>在固定算术工作量下最小化 E_op</strong>：tile 顺序、数据布局变换、协作式数据复用，减少 off-chip 访存与 cache 访问。降低 attention output projection 的访存与能耗后，<strong>多层 prefill 延迟降低近 6%，其中一半以上来自下游算子变快。</strong></p>
+<p><strong>(c) 流水线级功率预算与评测方法论。</strong>
+当通信在关键路径上时，<strong>刻意降低并发计算流的资源利用率</strong>，以保住关键路径的频率余量。评测上：候选 kernel 必须按全阶段/端到端评估，用 <strong>ABBA 交错</strong>抵消热漂移与频率历史漂移，并按<strong>实测运行频率</strong>做 profiling——"本地中性甚至略慢"的 kernel，只要下游频率恢复的收益更大，就应当采纳。</p>
+<blockquote>
+<p><strong>这一节的方法论价值超过它的结论价值。</strong> 它意味着：在功率受限的推理集群里，kernel 基准测试的传统做法（孤立、warm-cache、取最快）系统性地给出错误答案。</p>
+</blockquote>
+<hr />
+<h2 id="6-xiao-batch-de-ji-xian-fast-megaengine">6. 小 batch 的极限：Fast MegaEngine</h2>
+<p>聚合吞吐（AFD、continuous batching）解决的是"每芯片多少 token"；单请求低延迟解决的是"每个用户多少 tps"。M4 两条腿都做。</p>
+<h3 id="6-1-jie-gou">6.1 结构</h3>
+<ul>
+<li><strong>8 路张量并行</strong>切分权重流量；</li>
+<li>整个 decode step 是<strong>一条常驻 kernel 链</strong>：每层每 GPU 两个 persistent kernel（attention 侧 + MoE 侧），网格 = 每 CU 一个 workgroup；</li>
+<li>workgroup 内部分工：<strong>consumer 线程组</strong>驱动 MMA，<strong>producer 线程组</strong>用异步 bulk-copy 把权重页与 KV 行推进 barrier ring。</li>
+</ul>
+<h3 id="6-2-tong-xin-de-shi-xian-xi-jie-zhe-li-cang-zhao-da-liang-gong-cheng-jia-zhi">6.2 通信的实现细节（这里藏着大量工程价值）</h3>
+<ul>
+<li>TP 的 all-reduce 折叠进 kernel：output projection 的 reduce-scatter、MoE 输出的 all-gather，都是把 <strong>16 字节、带 epoch tag 的记录直接 push 进对端 arena</strong>（一张映射进所有 GPU 地址空间的缓冲）；</li>
+<li>接收 workgroup 只 poll 自己需要的 tag，<strong>数据和 tag 用一次 single-copy-atomic load 一起读</strong>；</li>
+<li><strong>不用 grid barrier，不用集合通信库，没有任何一步与 host 同步。</strong></li>
+</ul>
+<p>性能账：68 层 = <strong>136 个 kernel（indexer rank 上 137 个）</strong>，构成一条"早依赖启动"的链——kernel 的 consumer 线程在<strong>触发后继之前</strong>才等待前驱网格，而不是在 kernel 入口等；于是先完成的 workgroup 在前驱排空时就已把 CU 交给下一个 kernel。整个 step 重放为<strong>两张捕获好的执行图，中间无 host 工作</strong>。</p>
+<h3 id="6-3-zhuan-yong-indexer-rank">6.3 专用 indexer rank</h3>
+<p>8 卡中拿 1 卡专门跑 Index Branch：rank0 持有全部 68 层的 index 投影与压缩索引缓存，只服务 index head；其余卡分担 Main Branch 的 128 个 query head。</p>
+<pre><code>rank0 在第 ℓ 层 kernel 内计算第 ℓ+1 层的 index（输入 u_{ℓ-1} 在 ℓ-1 层 MoE 结束即确定）
+ → top-128 在&quot;没有 routed expert 工作&quot;的 MoE workgroup 上执行
+ → block ID 作为记录 push 进第 ℓ+1 层 attention rank 的 arena
+ → 第 ℓ+1 层 attention 的 producer 组发现 ID 已发布，直接预取恰好 2048 个 token
+</code></pre>
+<p>前两层仍在关键路径上选择，第 2 层之后索引选择基本完全被 Main Branch 注意力掩盖。<strong>这是"前瞻 = 换核"的极致版本：不看前瞻，多卡方案根本无从谈起。</strong></p>
+<hr />
+<h2 id="7-afd-yu-ep-kuan-du-yong-suan-shu-qiang-du-gong-shi-xuan-chu-tian-dian">7. AFD 与 EP 宽度：用算术强度公式选出"甜点"</h2>
+<p>第 3.3.3 节把一个系统配置问题变成了可解析的公式。这是本文最值得抄走的一段推导。</p>
+<h3 id="7-1-dan-ge-routed-expert-de-suan-shu-qiang-du">7.1 单个 routed expert 的算术强度</h3>
+<p><code>d=7168</code>、<code>d_ff=5120</code>、FP4（4 bit，含 scale 元数据）。处理 <code>x</code> 个 token：</p>
+<pre><code>FLOPs ≈ 6·x·d·d_ff          权重字节 ≈ 34·d·d_ff/... （FP4 下）
+激活流量 a(x) = x·(4 + 24 + 2) 字节   (FP4 FC1 输入 + FP4 中间写/读 + BF16 FC2 输出)
+
+I_FFN(x) = 6x/(34 + x) → 渐近 I_max = 6；半饱和点 x_1/2 = 34 tokens
+</code></pre>
+<p>含义：<strong>x 远小于 34 时完全被权重读绑定；x 增大到几十个 token 才进入计算绑定区。</strong> 换句话说，decode 的 expert 需要<strong>攒够 batch</strong> 才有意义。</p>
+<h3 id="7-2-san-tiao-zan-batch-de-lu-wei-shen-me-zhi-xuan-afd">7.2 三条攒 batch 的路，为什么只选 AFD</h3>
+<table><thead><tr><th>路径</th><th>手段</th><th>问题</th></tr></thead><tbody>
+<tr><td>增大单 rank 并发 c_o</td><td>更多请求</td><td>受延迟 SLO 约束</td></tr>
+<tr><td>增大 EP 宽度 E</td><td>聚合更多 rank 的 token</td><td>通信 fan-out 上升，dispatch/combine 成为瓶颈</td></tr>
+<tr><td><strong>AFD</strong></td><td>把多个 attention rank 的 token 聚进<strong>固定宽度</strong>的 FFN 组</td><td>attention 侧 batch 不变、EP 组不扩宽</td></tr>
+</tbody></table>
+<pre><code>x_AFD ≈ (m · k · w) / (12 · ...)     (m = 每 attention rank 的 micro-batch 请求数，w = attention rank 数)
+</code></pre>
+<h3 id="7-3-ep16-wei-shen-me-shi-tian-dian-figure-12">7.3 EP16 为什么是甜点（Figure 12）</h3>
+<ul>
+<li>EP8：FFN 权重读时间翻倍 → 每层延迟上升 → decode TPS 受限；</li>
+<li><strong>EP32：每个 expert 的"有用 token 批量"并不比 EP16 更大，但 FFN–combine 的交叉时间几乎减半</strong>；</li>
+<li>交叉点提前意味着 FFN 阶段更快，那么 attention 阶段也必须同步变快，否则 attention 成为新瓶颈；而缩短 attention 时间需要更小的 per-rank micro-batch，这会把 attention 推到其高效饱和区<strong>以下</strong>，反而降低 GPU 利用率和端到端吞吐。</li>
+</ul>
+<blockquote>
+<p><strong>EP16 不是"平衡"的结果，是"两端都不可再让"的结果。</strong> 这类"最小可行宽度"的论证在工程上极其有用。</p>
+</blockquote>
+<h3 id="7-4-si-xiang-xie-tong-you-hua-que-yi-bu-ke">7.4 四项协同优化（缺一不可）</h3>
+<ol>
+<li><strong>跨 micro-batch 的 shared-expert 融合</strong>：shared expert 输出要等 routed dispatch→FFN→combine 完成才被消费，因此多个 micro-batch 的 shared-expert 输入可以合成一个 GEMM，摊销权重读；</li>
+<li><strong>小 batch MSA2 kernel + INT8 combine</strong>：combine 流量减半；</li>
+<li><strong>两级均衡</strong>：粗粒度按容量配比 attention/FFN，运行时在 FFN 的"扁平内存绑定区"内调 micro-batch 数与大小；</li>
+<li><strong>EP16 组宽</strong>（见上）。</li>
+</ol>
+<hr />
+<h2 id="8-rl-de-suan-li-jing-ji-xue-scale-out-then-scale-in">8. RL 的算力经济学：scale-out-then-scale-in</h2>
+<p>第 6 章的核心不是算法，而是**"如何把 RL 算力花得不浪费"**。</p>
+<h3 id="8-1-jie-gou">8.1 结构</h3>
+<pre><code>Scale Out：28 个领域专家 RL 并行训练（7+ 领域：Coding 9、Terminal&amp;Agent 6、Computer Use 4、Design 2、Science 2、Cyber 1、Finance 2、其他 2）
+Scale In ：MOPD（multi-teacher on-policy distillation）合并为单一模型
+</code></pre>
+<p>总账：<strong>mid-training 20%、RL 21% 的预训练算力预算</strong>，且曲线未见饱和。</p>
+<h3 id="8-2-mopd-wei-shen-me-bian-yi">8.2 MOPD 为什么"便宜"</h3>
+<p>MOPD 用 <strong>sampled-token supervision</strong>：student 自己 rollout，<strong>frozen teacher 只对同一批 sampled token 在同一上下文下打分</strong>，用 log-prob 差作为稠密 token 级信号。</p>
+<p>省在两处，都很关键：</p>
+<ol>
+<li><strong>不需要 expert rollout</strong> —— 否则每个专家都要一套独立的环境集群（这是 RL 成本的大头）；</li>
+<li><strong>不需要物化或传输 vocab 大小的专家分布</strong> —— 只传一个标量 log-prob。</li>
+</ol>
+<p>因此专家的成本从"生成"降级为"批量 prefill 打分"，可以直接跑在 Forge 上。</p>
+<h3 id="8-3-forge-ba-rl-de-si-chong-lang-fei-zhu-yi-xiao-chu">8.3 Forge：把 RL 的四种浪费逐一消除</h3>
+<p><strong>(a) 浪费一：进程内角色错配。</strong> Rollout 与 Trainer <strong>共享同一加速器池</strong>，RL Scheduler 按迭代阶段动态切换节点角色；rollout 内部 EPD 分离（Encode / Prefill / Decode），P/D 支持<strong>在线原地热切换</strong>。</p>
+<p><strong>(b) 浪费二：KV 失效导致的全量重算。</strong> 每轮权重更新使上一轮所有 KV 失效，所有轨迹必须在新权重下 <strong>reprefill</strong> 累积上下文。因此迭代一开始<strong>全部 rollout 节点进入 Prefill 角色</strong>以最大化 reprefill 吞吐。</p>
+<p><strong>(c) 浪费三：长尾拖住 FIFO 窗口。</strong> 组合三件事：</p>
+<ul>
+<li><strong>Unified Trajectory Predictor</strong> 预测工具返回时间 / 剩余轮数 / 剩余 token；</li>
+<li>提前把 top-k 长尾轨迹路由到 <strong>Fast MegaEngine</strong> 低延迟通道，"从源头压缩长尾"；</li>
+<li>主池够一个训练 batch 就<strong>立刻转 Trainer</strong>，剩余长尾迁到 fast lane（<strong>直接迁移 KV 上下文，避免 reprefill</strong>，并记录分段 policy 版本与行为 log-prob 做 off-policy 修正）。</li>
+</ul>
+<p>效果：<strong>P90 staleness −37%、P99 −68%</strong>，不损 rollout/training 吞吐。</p>
+<p><strong>(d) 浪费四：调度滞后。</strong> 论文有一段精彩的论证——<strong>agentic RL rollout 不是开放世界在线服务</strong>：总并发有界、每个会话的当前轮次/工具调用/累积上下文都被集中跟踪、每次工具调用完成必然确定性地进入下一轮或终止，连模拟用户轮次都是瞬时的。<strong>所以未来推理需求是可计算的</strong>，应当前瞻式调度而不是反应式 autoscaling。</p>
+<p>具体：AFlow 维护 <strong>Global Session Table</strong> + 预测器，每 5 秒向 Forge 上报标准化状态；Forge 用在线采集的 prefill/decode profile 表构建前瞻成本模型（显式计入 HBM KV 容量约束与 <strong>P/D 切换本身的成本</strong>），求解 horizon 内最优 P/D 配比，仅当预计吞吐增益超过净收益阈值时才切换；短时尖峰交给队列吸收。</p>
+<p>结果：<strong>有效 rollout 吞吐相对固定 P/D 提升 51%，相对反应式滞后切换提升 13%</strong>；原地 P/D 热切换 <strong>5–10 秒</strong>（除权重通信与 reshard 外几乎零额外开销，靠预留虚拟地址 + 按需映射物理显存 + 执行图预捕获实现）。</p>
+<h3 id="8-4-si-ge-shuang-xiang-rollout-training-xie-tong">8.4 四个"双向"rollout–training 协同</h3>
+<p><strong>(1) Tree-MSA：前缀共享的训练。</strong> Agent 轨迹天然是树（上下文压缩、历史重写、子 agent 调用造成长公共前缀）。按 MSA2 的 <strong>KV block 边界</strong>把同一轨迹的多次调用合并成一棵前缀树，一次算出共享前缀；模型侧用 tree attention 限制每个 token 只看自己分支的祖先路径，再用 position mapping 反合并以计算 per-call loss —— <strong>loss 与梯度严格等价于独立序列训练</strong>。</p>
+<p>配套 <strong>capacity-aware packing</strong>：超出行容量 M 时，<strong>main-path-first</strong> 打包（先装最长主路径及其深分叉）而非插入序打包，避免跨行复制深前缀。而且 Tree-MSA 把 CP 的分区依据从"物理位置"改成"<strong>实际可见祖先路径长度</strong>"——在 tree mask 下索引扫描量正比于可见路径，而不是序列位置。</p>
+<p><strong>(2) Rollout-driven EPLB：用 rollout 的真实路由替代历史外推。</strong> 传统 EPLB 只能从历史 step 外推未来负载；而在半异步 RL 中，rollout 记录的 per-token 路由<strong>就是</strong>下一训练 step 的真实负载。</p>
+<ul>
+<li>训练侧（受优化器状态显存 + 跨节点带宽双重约束，不能大规模动态复制专家）：
+<ul>
+<li><strong>跨节点 Expert Shuffle</strong>（每 step 前置，聚合 mini-batch 路由计数，热专家与对端冷专家<strong>连同参数和优化器状态一起迁移</strong>，step 内固定）；</li>
+<li><strong>节点内 Expert Duplication</strong>（每层执行时把该层热专家权重经高带宽节点内互联流入对端<strong>每层临时缓冲</strong>，分摊 token 并反向归约梯度，<strong>不增加常驻参数/优化器显存</strong>）。</li>
+</ul>
+</li>
+<li>Rollout 侧（无优化器状态负担）：<strong>Rollout EPLB</strong> 在权重同步时直接按 step n−1 的路由统计更新跨节点常驻专家映射与冗余副本槽位。</li>
+</ul>
+<p>收益：<strong>训练效率 +15%、rollout decode 吞吐 +18%、小 EP 场景 prefill 吞吐 +6%。</strong></p>
+<p><strong>(3) DSpark + RAR：不让投机解码的收益随 RL 衰减。</strong> 策略持续漂移会让 draft 的接受长度衰减。方案：DSpark 与策略<strong>在线联合训练</strong>（复用 backbone 隐状态，加权辅助损失，每步随权重同步到推理引擎）。</p>
+<p>关键洞察在<strong>监督位置的分布</strong>：draft 最常在 target 的<strong>高熵 token 位置</strong>被拒，而这些位置恰好是后续投机块的<strong>起始 anchor</strong>；实际 rollout 的 anchor 在序列上分布<strong>不均匀</strong>。固定 anchor 预算下均匀采样，会把算力浪费在"已经高接受率的低熵位置"。**RAR（Rollout Anchor Replay）**记录 rollout 中真实 anchor 位置，训练时直接从这些位置采样。</p>
+<p>效果（Figure 27，coding RL）：冻结 draft 的 EAL 从 4.42 衰减到 4.23；联合训练但不加 RAR <strong>几乎无改善</strong>（说明单纯均匀监督无效）；<strong>联合训练 + RAR 稳定在 4.4–4.6 区间</strong>。</p>
+<p><strong>(4) Shared Vision Encoder。</strong> 朴素多模态 RL 里每张图在 rollout 和 training 各算一次 ViT。当 ViT 与 projector 在 RL 中冻结、且预处理<strong>逐位对齐</strong>时，两次结果完全一致。于是把视觉编码拆到<strong>共享的 Vision Encoder 节点</strong>，rollout 产出的 embedding 直接写入全局 Storage Pool，trainer 与多轮 prefill 复用；cache miss 时把共享编码池当作"pipeline stage 0 之前的远程 stage"，按 micro-batch 流水线化并 RDMA 流式传给 trainer。</p>
+<p>收益：<strong>多模态 RL 端到端吞吐 +4.6%</strong>，并且把原始图像张量与 ViT 激活从 trainer 显存里清出去、避免异构 ViT 计算破坏 LLM 的 PP 均衡。</p>
+<h3 id="8-5-mopd-de-zhuan-jia-shi-jian-fu-yong">8.5 MOPD 的专家时间复用</h3>
+<p>一个 MOPD 实验可能同时跑 <strong>40+ 个垂域专家</strong>打分，而请求量在域间<strong>高度偏斜</strong>。为每个专家独占实例会让大量加速器空转（Figure 23a）。</p>
+<p>于是做<strong>时间复用</strong>，但前提是切换开销足够低：</p>
+<ul>
+<li>从文件系统加载权重每次切换要 <strong>&gt;100 秒 I/O</strong>，会把复用的收益全部吃掉；</li>
+<li><strong>Checkpoint Service</strong> 预先把权重从文件系统加载进分布式存储池，切换时目标实例经 <strong>RDMA 直接拉取权重分片</strong>：3T 模型的切换延迟压到 <strong>&lt;10 秒</strong>；</li>
+<li>更进一步 <strong>Delta-Based Hot-Switching</strong>：域专家都从同一 base 微调而来，权重差很小；预计算、压缩、存入池中，切换时只拉增量并在加速器上解压。<strong>压缩后的权重增量仅占完整 checkpoint 的 1%–10%</strong>，于是存储池能常驻多得多的"待切换"专家。</li>
+</ul>
+<p>调度策略：正常情况下仅当候选专家队列深度显著超过在役专家时才切换；一旦下一个训练 batch <strong>仅仅卡在少数未打分样本上</strong>，立即抢占式切到那个卡住 window head 的专家（Blocking Mode）。</p>
+<blockquote>
+<p>这是"<strong>把冷启动成本降到可复用阈值以下，就能把静态分配换成动态复用</strong>"的教科书案例。</p>
+</blockquote>
+<h3 id="8-6-zai-xian-rong-cuo">8.6 在线容错</h3>
+<p>RL 比预训练更难恢复：策略每步都变，无法每步同步 checkpoint；长轨迹不能在单实例崩溃时丢弃。所以按故障类型选最低成本恢复路径：每迭代异步快照（丢失上限 1 个迭代）→ HBM 常驻快速恢复（权重句柄按引用交给本地 holder daemon，替换实例 <strong>≈7 秒</strong>回收）→ 分级故障处理（瞬时故障原地重启，硬件故障换备用节点不重启作业）→ <strong>可抢占备用池</strong>（平时以低优先级跑 rollout 并贡献 DRAM/SSD 给全局 KV cache 与 Checkpoint Service）。</p>
+<hr />
+<h2 id="9-jing-du-ba-qat-cong-yu-xun-lian-yi-lu-pu-dao-serving">9. 精度：把 QAT 从预训练一路铺到 serving</h2>
+<p>M4 的低精度不是"部署时量化"，而是<strong>从 1M 上下文 mid-training 开始，贯穿 SFT、RL rollout 与线上推理，共享同一套量化方案</strong>。</p>
+<table><thead><tr><th>范围</th><th>方案</th><th>关键细节</th></tr></thead><tbody>
+<tr><td>routed MoE 专家线性层</td><td><strong>block-scaled FP4</strong></td><td>1D block-wise，<strong>不用随机 Hadamard 变换</strong>；per-token scaling 与 FP4 packing <strong>融合</strong>以避免中间访存</td></tr>
+<tr><td>attention 投影、shared expert</td><td>FP8</td><td>—</td></tr>
+<tr><td>反向</td><td><strong>BF16 GEMM + 反量化后的前向操作数</strong></td><td>保持与量化前向一致</td></tr>
+<tr><td>稀疏注意力 qkv</td><td>FP8 E4M3，<strong>无 block scaling</strong></td><td>—</td></tr>
+<tr><td>indexer Q/K</td><td><strong>block-scaled FP4</strong></td><td>用反量化表示做 BF16 打分 → <strong>训练时就暴露选择误差</strong></td></tr>
+<tr><td>value 梯度</td><td>用重算分数 + log-sum-exp + <strong>重放的 scaling 统计</strong> 重建概率操作数</td><td>复现前向缩放与 FP8 舍入（Attn-QAT 思路）</td></tr>
+</tbody></table>
+<p>两个值得强调的点：</p>
+<ol>
+<li><strong>"反向用 BF16 + 反量化前向操作数"</strong> 是一个务实选择：既让反向数值稳定，又让前向-反向语义对齐（straight-through 的更精细版本）。</li>
+<li><strong>FP4 RL 的隐性陷阱</strong>：对 FP32 master weight 的微小更新可能在量化时<strong>丢失</strong>，无法传播到用于 rollout 的低精度参数，导致早期提升受限、收敛变慢。解法：master weight 从高精度 SFT 权重初始化，或同步到 FP4 参数时用<strong>随机舍入</strong>，且<strong>按域独立启用</strong>（按经验结果）。</li>
+</ol>
+<hr />
+<h2 id="10-jie-guo-zen-me-du-ascend-950dt-shang-de-1589-tps-chip-yi-wei-zhao-shen-me">10. 结果怎么读：Ascend 950DT 上的 1589 tps/chip 意味着什么</h2>
+<p>Figure 1b 的对比是全文的"点睛之笔"，但必须读对它。</p>
+<p><strong>硬件对比（950DT vs GB300）</strong></p>
+<table><thead><tr><th>指标</th><th>比值</th></tr></thead><tbody>
+<tr><td>HBM 容量</td><td>144 vs 288 GB → <strong>0.50×</strong></td></tr>
+<tr><td>HBM 带宽</td><td>4 vs 8 TB/s → <strong>0.50×</strong></td></tr>
+<tr><td>FP8 峰值</td><td>1 vs 5 PF → <strong>0.20×</strong></td></tr>
+<tr><td>FP4 峰值</td><td>2 vs 15 PF → <strong>0.13×</strong></td></tr>
+</tbody></table>
+<p><strong>结果</strong>：M4（2.7T）在 950DT 上 <strong>1,589 tps/chip @ 100 tps/user</strong>，与 GB300 上更小的同行持平，超过全部 GB200 基线。</p>
+<p><strong>正确的解读方式</strong>：这不是"国产卡更强"。这是在 <strong>1/7.7 的 FP4 峰值算力</strong>下达到同等吞吐，说明——</p>
+<blockquote>
+<p><strong>M4 主动把工作负载从"算力绑定"迁移到了"访存/容量绑定"，再用 MSA2 + MFlashKV 把访存与容量也压下去。</strong> 于是在一张算力弱、带宽弱、容量小的卡上，模型仍然跑得动。</p>
+</blockquote>
+<p>这正是"用架构换硬件适配性"的商业价值：<strong>可用算力池从"某一家旗舰卡"扩展到"异构多池"</strong>，而这在算力受限的现实里，等价于算力总量的增加。论文开篇就把这点讲明了——"expanding our usable compute capacity across a broader range of accelerators"。</p>
+<hr />
+<h2 id="11-pi-pan-xing-yue-du-na-xie-shi-ying-jie-lun-na-xie-huan-mei-bei-yan-zheng">11. 批判性阅读：哪些是硬结论，哪些还没被验证</h2>
+<p>这部分论文没有写，但读的人必须自己补上。</p>
+<p><strong>（1）固定 2048 token 的注意力预算是把双刃剑。</strong>
+预算不随上下文增长，所以 1M 上下文与 24K 上下文的注意力成本相同——这是能效的核心来源，也是 YaRN 可以<strong>省掉 attention temperature scaling</strong> 的原因（论文明确指出这一点，逻辑自洽）。但代价是：<strong>1M 上下文里的有效召回率完全取决于 indexer 的选择质量</strong>，而论文只给了 kernel 吞吐（Figure 6），<strong>没有给"稀疏 vs 全注意力"的质量对比曲线</strong>。这是最需要外部复现的部分。</p>
+<p><strong>（2）indexer 前瞻用的是代理状态。</strong>
+<code>x_ℓ = RMSNorm_{ℓ-2}(u_{ℓ-2})</code> 是两层之前、MoE 之前的残差。理论上"第 ℓ 层的选择"与"第 ℓ−2 层的表示"之间的分布漂移会随深度累积。前 2 层不用前瞻（说明作者知道早期层最敏感），但<strong>中间层与深层的影响没有任何 ablation</strong>。</p>
+<p><strong>（3）功率墙结论的可迁移性存疑。</strong>
+"接受降频优于限制资源"、"给 kernel 塑形功率比删掉它更好"这些结论<strong>高度依赖具体加速器的 DVFS 行为</strong>（快保护机制 + 慢自适应控制的双时间尺度、频率状态跨资源共享）。在功率管理策略不同的硬件上，系数（10%、6%、60–150%）会变。<strong>方法论可迁移，数字不可迁移。</strong></p>
+<p><strong>（4）"RL 只花 21% 预训练算力"需要谨慎解读。</strong>
+这个比例是按 FLOPs 计的。但 RL 的真实成本在<strong>环境与沙箱</strong>（CPU 侧、并发会话、工具执行），这些不计入加速器 FLOPs。论文用 MSynth/AFlow/Forge 大幅降低了这部分，但"21%"绝不等价于"RL 很便宜"。</p>
+<p><strong>（5）自建基准与竞争力的边界。</strong>
+Table 2 显示 M4 在 FrontierCode-AA 2.0 上 33.0（开源第一，但远低于 Claude Fable 5.2 的 48.8），而 <strong>Terminal Bench 4.1 上 56.6 明显低于 Kimi K3.1-Pro 的 68.2</strong>。论文的诚实之处在于没有回避这些格子；但读者也应看到，"开源 SOTA"是<strong>在特定基准组合上</strong>成立的。结论部分作者自己也承认"a capability gap relative to frontier proprietary models remains"。</p>
+<hr />
+<h2 id="12-ke-qian-yi-de-qi-tiao-gong-cheng-yuan-ze">12. 可迁移的七条工程原则</h2>
+<p>把这篇论文压缩成可以拿去用的东西：</p>
+<ol>
+<li><strong>先算 roofline，再定架构超参。</strong> Q/KV 头比、head dim、block size 都是方程的解，不是搜索的结果。每个超参都要能回答"它优化了哪个比值"。</li>
+<li><strong>稀疏性的敌人不是 FLOPs，是算术强度和碎片化。</strong> 减少计算量却降低复用率、破坏 tile 形状、引入 padding，会得到更慢的 kernel。</li>
+<li><strong>把容量问题转换成调度问题。</strong> SSD 放 KV 的前提不是"SSD 快"，而是"页对齐 + 两层前瞻 + 异步提交/完成分离"。</li>
+<li><strong>让"不依赖"的算子尽早跑。</strong> KL 反向不依赖注意力梯度、indexer 不依赖当前层输入、shared expert 可以跨 micro-batch 融合——<strong>语义依赖分析是最高性价比的优化来源</strong>。</li>
+<li><strong>通信不要占计算单元。</strong> 能走 copy engine 的走 copy engine，能用常驻 kernel + peer arena + single-copy-atomic 的不要用集合通信库。</li>
+<li><strong>在功率受限区间，kernel 的成本包含它留给后继者的频率外部性。</strong> 评测必须端到端、ABBA 交错、按实测频率。孤立基准会骗你。</li>
+<li><strong>把"冷启动/切换"成本压到复用阈值以下，静态分配就可以换成动态复用。</strong> 3T 模型 &lt;10 秒切换、P/D 5–10 秒热切换、7 秒 HBM 常驻恢复——这三个数字撑起了整个 Forge 的弹性。</li>
+</ol>
+<hr />
+<h2 id="jie-yu">结语</h2>
+<p>M4 报告最值得学的地方，是它把"计算资源"这个概念拆成了<strong>四本账</strong>并分别记账：</p>
+<ul>
+<li><strong>FLOPs</strong>（由 MoE 稀疏度与 MMA tile 利用率决定）</li>
+<li><strong>字节</strong>（由 KV 表示、block 对齐、访存复用决定）</li>
+<li><strong>容量</strong>（由 KV/权重占用与存储层级决定）</li>
+<li><strong>瓦特</strong>（由功率状态在算子间的传递决定）</li>
+</ul>
+<p>大多数团队只记第一本账。而 M4 的四本账里，<strong>后三本才是 2.74T 模型能够跑在 0.13× FP4 峰值算力硬件上的真正原因</strong>。</p>
+<p>它给出的最强信号不是"开源模型追上了闭源"，而是：<strong>在算力受限的条件下，"每 FLOP 的智能"可以通过系统级的协同设计被显著改写——而且改写它的杠杆，主要不在算法，在系统。</strong></p>
+
+    </div>
+</article>
+
+<style>
+    .post-container {
+        max-width: 800px;
+        margin: 0 auto;
+        padding: 2rem;
+        font-size: 1rem;
+        line-height: 1.8;
+    }
+
+    .post-header {
+        margin-bottom: 3rem;
+        text-align: center;
+    }
+
+    .post-title {
+        font-size: 2rem;
+        color: #333;
+        margin-bottom: 1rem;
+    }
+
+    .post-date {
+        color: #666;
+        font-size: 0.9rem;
+    }
+
+    .post-content {
+        color: #333;
+    }
+
+    .post-content p {
+        margin-bottom: 1.5rem;
+        font-size: 1rem;
+    }
+
+    .post-content h2 {
+        font-size: 1.6rem;
+        margin: 2rem 0 1rem;
+    }
+
+    .post-content h3 {
+        font-size: 1.3rem;
+        margin: 1.8rem 0 1rem;
+    }
+
+    .post-content ul, .post-content ol {
+        margin-bottom: 1.5rem;
+        padding-left: 2rem;
+    }
+
+    .post-content li {
+        margin-bottom: 0.5rem;
+    }
+
+    .post-content img {
+        max-width: 100%;
+        height: auto;
+        margin: 2rem auto;
+        display: block;
+    }
+
+    .post-content blockquote {
+        border-left: 4px solid #007bff;
+        padding-left: 1rem;
+        margin: 1.5rem 0;
+        color: #555;
+        font-style: italic;
+    }
+
+    .post-content code {
+        background: #f8f9fa;
+        padding: 0.2rem 0.4rem;
+        border-radius: 3px;
+        font-size: 0.9em;
+    }
+
+    .post-content pre {
+        background: #f8f9fa;
+        padding: 1rem;
+        border-radius: 8px;
+        overflow-x: auto;
+        margin: 1.5rem 0;
+    }
+
+    .post-content pre code {
+        background: none;
+        padding: 0;
+    }
+
+    .post-content table {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 1.5rem 0;
+    }
+
+    .post-content th,
+    .post-content td {
+        padding: 0.75rem 1rem;
+        border: 1px solid #ddd;
+        text-align: left;
+    }
+
+    .post-content th {
+        background: #f8f9fa;
+        font-weight: 600;
+    }
+
+    .post-content tr:nth-child(even) td {
+        background: #fafafa;
+    }
+</style>
+
+    </div>
+  </section>
+</body>
+
+</html>

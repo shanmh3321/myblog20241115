@@ -9,7 +9,8 @@ jobs:
       - name: checkout
         uses: actions/checkout@v4
       - name: build_and_deploy
-        uses: shalzz/zola-deploy-action@master
+        # 固定 zola 0.19.2：本仓库模板使用旧版 Tera 语法，0.23.x 会构建失败
+        uses: shalzz/zola-deploy-action@v0.19.2
         env:
           # Target branch
           PAGES_BRANCH: gh-pages

@@ -44,7 +44,7 @@
             {% set thoughts_lines = thoughts_content | split(pat="\n") %}
             {% set thought_count = 0 %}
             {% for line in thoughts_lines %}
-                {% if line is starting_with("> ") and thought_count < 10 and not line is starting_with("+++") %}
+                {% if line is starting_with(pat="> ") and thought_count < 10 and not line is starting_with(pat="+++") %}
                     {% set_global thought_count = thought_count + 1 %}
                     <div class="thought-item">
                         <div class="thought-content">

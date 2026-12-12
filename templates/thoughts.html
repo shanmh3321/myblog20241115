@@ -7,7 +7,7 @@
     <div class="thoughts-list">
         {% set thoughts_lines = section.content | split(pat="\n") %}
         {% for line in thoughts_lines %}
-            {% if line is starting_with("> ") %}
+            {% if line is starting_with(pat="> ") %}
                 <div class="thought-item">
                     <div class="thought-content">
                         {{ line | replace(from="> ", to="") | markdown | safe }}
